@@ -1,13 +1,15 @@
 //! Drop-in replacement for Windows `ftp.exe` that uses passive mode for all transfers.
 
+mod commands;
+mod windows;
+
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write};
 use std::mem;
 use std::net::{SocketAddr, TcpStream};
-use std::os::windows::process::CommandExt;
 use std::path::{Component, Path};
-use std::process::{self, Command};
+use std::process;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "
@@ -37,211 +39,6 @@ Notes:
   - mget and mput commands take y/n/q for yes/no/quit.
   - Use Control-C to abort commands.
 ";
-
-/// An interactive command: the name users type (or abbreviate) and its help text.
-#[derive(Debug, PartialEq)]
-struct CommandInfo {
-    name: &'static str,
-    help: &'static str,
-}
-
-const COMMANDS: &[CommandInfo] = &[
-    CommandInfo {
-        name: "!",
-        help: "escape to the shell",
-    },
-    CommandInfo {
-        name: "?",
-        help: "print local help information",
-    },
-    CommandInfo {
-        name: "append",
-        help: "append to a file",
-    },
-    CommandInfo {
-        name: "ascii",
-        help: "set ascii transfer type",
-    },
-    CommandInfo {
-        name: "bell",
-        help: "beep when command completed",
-    },
-    CommandInfo {
-        name: "binary",
-        help: "set binary transfer type",
-    },
-    CommandInfo {
-        name: "bye",
-        help: "terminate ftp session and exit",
-    },
-    CommandInfo {
-        name: "cd",
-        help: "change remote working directory",
-    },
-    CommandInfo {
-        name: "close",
-        help: "terminate ftp session",
-    },
-    CommandInfo {
-        name: "delete",
-        help: "delete remote file",
-    },
-    CommandInfo {
-        name: "debug",
-        help: "toggle debugging mode",
-    },
-    CommandInfo {
-        name: "dir",
-        help: "list contents of remote directory",
-    },
-    CommandInfo {
-        name: "disconnect",
-        help: "terminate ftp session",
-    },
-    CommandInfo {
-        name: "get",
-        help: "receive file",
-    },
-    CommandInfo {
-        name: "glob",
-        help: "toggle metacharacter expansion of local file names",
-    },
-    CommandInfo {
-        name: "hash",
-        help: "toggle printing `#' for each buffer transferred",
-    },
-    CommandInfo {
-        name: "help",
-        help: "print local help information",
-    },
-    CommandInfo {
-        name: "lcd",
-        help: "change local working directory",
-    },
-    CommandInfo {
-        name: "literal",
-        help: "send arbitrary ftp command",
-    },
-    CommandInfo {
-        name: "ls",
-        help: "nlist contents of remote directory",
-    },
-    CommandInfo {
-        name: "mdelete",
-        help: "delete multiple files",
-    },
-    CommandInfo {
-        name: "mdir",
-        help: "list contents of multiple remote directories",
-    },
-    CommandInfo {
-        name: "mget",
-        help: "get multiple files",
-    },
-    CommandInfo {
-        name: "mkdir",
-        help: "make directory on the remote machine",
-    },
-    CommandInfo {
-        name: "mls",
-        help: "nlist contents of multiple remote directories",
-    },
-    CommandInfo {
-        name: "mput",
-        help: "send multiple files",
-    },
-    CommandInfo {
-        name: "open",
-        help: "connect to remote ftp",
-    },
-    CommandInfo {
-        name: "prompt",
-        help: "force interactive prompting on multiple commands",
-    },
-    CommandInfo {
-        name: "put",
-        help: "send one file",
-    },
-    CommandInfo {
-        name: "pwd",
-        help: "print working directory on remote machine",
-    },
-    CommandInfo {
-        name: "quit",
-        help: "terminate ftp session and exit",
-    },
-    CommandInfo {
-        name: "quote",
-        help: "send arbitrary ftp command",
-    },
-    CommandInfo {
-        name: "recv",
-        help: "receive file",
-    },
-    CommandInfo {
-        name: "remotehelp",
-        help: "get help from remote server",
-    },
-    CommandInfo {
-        name: "rename",
-        help: "rename file",
-    },
-    CommandInfo {
-        name: "rmdir",
-        help: "remove directory on the remote machine",
-    },
-    CommandInfo {
-        name: "send",
-        help: "send one file",
-    },
-    CommandInfo {
-        name: "status",
-        help: "show current status",
-    },
-    CommandInfo {
-        name: "trace",
-        help: "toggle packet tracing",
-    },
-    CommandInfo {
-        name: "type",
-        help: "set file transfer type",
-    },
-    CommandInfo {
-        name: "user",
-        help: "send new user information",
-    },
-    CommandInfo {
-        name: "verbose",
-        help: "toggle verbose mode",
-    },
-];
-
-const NEEDS_CONNECTION: &[&str] = &[
-    "append",
-    "cd",
-    "close",
-    "delete",
-    "dir",
-    "disconnect",
-    "get",
-    "literal",
-    "ls",
-    "mdelete",
-    "mdir",
-    "mget",
-    "mkdir",
-    "mls",
-    "mput",
-    "put",
-    "pwd",
-    "quote",
-    "recv",
-    "remotehelp",
-    "rename",
-    "rmdir",
-    "send",
-    "user",
-];
 
 const HASH_BYTES: u64 = 2048;
 
@@ -380,8 +177,9 @@ impl Ftp {
         if name.is_empty() {
             return;
         }
-        match lookup(&name) {
-            Ok(c) => self.run(c.name, rest, split_args(rest)),
+        match commands::lookup(&name) {
+            Ok(c) if c.needs_connection && self.control.is_none() => println!("Not connected."),
+            Ok(c) => self.run(c.name, rest, commands::split_args(rest)),
             Err(e) => println!("{e}"),
         }
     }
@@ -401,17 +199,17 @@ impl Ftp {
         io::stdout().flush().ok();
         let hide = secret && self.tty;
         if hide {
-            set_console_echo(false);
+            windows::set_console_echo(false);
         }
         let mut buf = Vec::new();
         let n = self.input.read_until(b'\n', &mut buf);
         if hide {
-            set_console_echo(true);
+            windows::set_console_echo(true);
         }
         if !matches!(n, Ok(1..)) {
             return None;
         }
-        let line = String::from_utf8(buf).unwrap_or_else(|e| decode_oem(e.as_bytes()));
+        let line = String::from_utf8(buf).unwrap_or_else(|e| windows::decode_oem(e.as_bytes()));
         let line = line
             .trim_start_matches('\u{feff}')
             .trim_end_matches(['\r', '\n']);
@@ -814,13 +612,9 @@ impl Ftp {
     }
 
     fn run(&mut self, name: &str, rest: &str, mut args: Vec<String>) {
-        if NEEDS_CONNECTION.contains(&name) && self.control.is_none() {
-            println!("Not connected.");
-            return;
-        }
         match name {
-            "!" => shell(rest),
-            "?" | "help" => help(args.first().map(String::as_str)),
+            "!" => windows::shell(rest),
+            "?" | "help" => commands::help(args.first().map(String::as_str)),
             "append" | "put" | "send" => {
                 if self.require_args(&mut args, 1, &["Local file ", "Remote file "]) {
                     let verb = if name == "append" { "APPE" } else { "STOR" };
@@ -1085,132 +879,6 @@ fn wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
     }
 }
 
-/// Splits on whitespace; double quotes group words (`put "my file.txt"`).
-#[must_use]
-fn split_args(line: &str) -> Vec<String> {
-    let (mut args, mut current, mut quoted, mut in_arg) = (Vec::new(), String::new(), false, false);
-    for c in line.chars() {
-        match c {
-            '"' => (quoted, in_arg) = (!quoted, true),
-            c if c.is_whitespace() && !quoted => {
-                if in_arg {
-                    args.push(mem::take(&mut current));
-                    in_arg = false;
-                }
-            }
-            c => (current.push(c), in_arg = true).1,
-        }
-    }
-    if in_arg {
-        args.push(current);
-    }
-    args
-}
-
-fn lookup(name: &str) -> Result<&'static CommandInfo, &'static str> {
-    if let Some(c) = COMMANDS.iter().find(|c| c.name == name) {
-        return Ok(c);
-    }
-    let mut hits = COMMANDS.iter().filter(|c| c.name.starts_with(name));
-    match (hits.next(), hits.next()) {
-        (Some(c), None) => Ok(c),
-        (Some(_), Some(_)) => Err("Ambiguous command."),
-        _ => Err("Invalid command."),
-    }
-}
-
-fn help(arg: Option<&str>) {
-    if let Some(name) = arg {
-        match lookup(&name.to_lowercase()) {
-            Ok(c) => println!("{:<16}{}", c.name, c.help),
-            Err(_) => println!("Invalid help command {name}."),
-        }
-        return;
-    }
-    println!("Commands may be abbreviated.  Commands are:\n");
-    let rows = COMMANDS.len().div_ceil(5);
-    for row in 0..rows {
-        let line: String = COMMANDS
-            .iter()
-            .skip(row)
-            .step_by(rows)
-            .map(|c| format!("{:<16}", c.name))
-            .collect();
-        println!("{}", line.trim_end());
-    }
-}
-
-fn shell(line: &str) {
-    let line = line.trim();
-    let mut command = Command::new(env::var("COMSPEC").unwrap_or("cmd.exe".into()));
-    if !line.is_empty() {
-        // raw_arg: cmd.exe parses its command line itself, so pass it through as typed.
-        command.raw_arg(format!("/C {line}"));
-    }
-    command.status().ok();
-}
-
-fn set_console_echo(on: bool) {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetStdHandle(id: u32) -> isize;
-        fn GetConsoleMode(handle: isize, mode: *mut u32) -> i32;
-        fn SetConsoleMode(handle: isize, mode: u32) -> i32;
-    }
-    const STD_INPUT_HANDLE: u32 = -10i32 as u32;
-    const ENABLE_ECHO_INPUT: u32 = 4;
-    // SAFETY: plain Win32 calls with a handle we just got and a valid pointer to a local u32.
-    unsafe {
-        let handle = GetStdHandle(STD_INPUT_HANDLE);
-        let mut mode = 0;
-        if GetConsoleMode(handle, &mut mode) != 0 {
-            SetConsoleMode(
-                handle,
-                if on {
-                    mode | ENABLE_ECHO_INPUT
-                } else {
-                    mode & !ENABLE_ECHO_INPUT
-                },
-            );
-        }
-    }
-}
-
-/// Decodes a non-UTF-8 script line with the OEM code page,
-/// which is what `echo ... >> script.txt` in cmd.exe writes.
-#[must_use]
-fn decode_oem(bytes: &[u8]) -> String {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn MultiByteToWideChar(
-            cp: u32,
-            flags: u32,
-            s: *const u8,
-            len: i32,
-            w: *mut u16,
-            wn: i32,
-        ) -> i32;
-    }
-    const CP_OEMCP: u32 = 1;
-    let mut wide = vec![0u16; bytes.len()];
-    // SAFETY: both pointers are valid for the lengths passed, and a code page never yields
-    // more UTF-16 units than input bytes, so `w` is large enough.
-    let len = unsafe {
-        MultiByteToWideChar(
-            CP_OEMCP,
-            0,
-            bytes.as_ptr(),
-            bytes.len() as i32,
-            wide.as_mut_ptr(),
-            wide.len() as i32,
-        )
-    };
-    if len <= 0 {
-        return String::from_utf8_lossy(bytes).into_owned();
-    }
-    String::from_utf16_lossy(&wide[..len as usize])
-}
-
 fn main() {
     let mut ftp = Ftp::new(Box::new(io::stdin().lock()), io::stdin().is_terminal());
     let Some(CommandLine { script, host }) = ftp.parse_args(env::args().skip(1)) else {
@@ -1237,247 +905,4 @@ fn main() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::net::TcpListener;
-    use std::path::PathBuf;
-    use std::thread;
-
-    #[test]
-    fn helpers() {
-        assert_eq!(
-            pasv_port(227, "227 Entering Passive Mode (10,0,0,1,195,80)."),
-            Some(195 * 256 + 80)
-        );
-        assert_eq!(pasv_port(227, "227 =10,0,0,1,4,1"), Some(1025));
-        assert_eq!(pasv_port(227, "227 Passive v2 (10,0,0,1,4,1)"), Some(1025));
-        assert_eq!(
-            pasv_port(229, "229 Entering Extended Passive Mode (|||6446|)"),
-            Some(6446)
-        );
-        assert_eq!(pasv_port(500, "500 nope"), None);
-
-        let (mut cr, mut out) = (false, Vec::new());
-        to_crlf(b"a\nb\r", &mut cr, &mut out);
-        assert_eq!(out, b"a\r\nb\r");
-        to_crlf(b"\nc\n", &mut cr, &mut out);
-        assert_eq!(out, b"\nc\r\n", "a CRLF split across two chunks stays CRLF");
-
-        assert!(
-            wildcard_match(b"*.TXT", b"a.txt")
-                && wildcard_match(b"f?o*", b"foo.bar")
-                && !wildcard_match(b"*.txt", b"a.txt.bak")
-        );
-
-        assert_eq!(
-            split_args(r#"put "C:\my file.txt"  x"#),
-            ["put", r"C:\my file.txt", "x"]
-        );
-        assert_eq!(split_args(r#"a "" b"#), ["a", "", "b"]);
-
-        assert_eq!(lookup("bi").map(|c| c.name), Ok("binary"));
-        assert_eq!(lookup("dir").map(|c| c.name), Ok("dir"));
-        assert_eq!(lookup("d"), Err("Ambiguous command."));
-        assert_eq!(lookup("xyz"), Err("Invalid command."));
-    }
-
-    #[test]
-    fn console_accepts_invalid_utf8() {
-        assert_eq!(Console.write(b"B\xfccher\n").unwrap(), 7);
-    }
-
-    #[test]
-    fn script_lines() {
-        let script = b"\xef\xbb\xbfopen h\r\nput B\xfccher.txt\r\nbye";
-        let mut f = Ftp::new(Box::new(io::Cursor::new(script.to_vec())), false);
-        assert_eq!(
-            f.ask("").as_deref(),
-            Some("open h"),
-            "BOM and CRLF are stripped"
-        );
-        let line = f.ask("").expect("a non-UTF-8 line must not end the script");
-        assert!(line.starts_with("put B"), "got {line:?}");
-        assert_eq!(
-            f.ask("").as_deref(),
-            Some("bye"),
-            "last line without newline"
-        );
-        assert_eq!(f.ask(""), None);
-    }
-
-    #[test]
-    fn flags() {
-        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let mut f = Ftp::new(Box::new(io::empty()), false);
-        let CommandLine { script, host } = f
-            .parse_args(args(&[
-                "-inv",
-                "-a",
-                "-s:x y.txt",
-                "-w:10",
-                "-x:1",
-                "host",
-                "21",
-            ]))
-            .unwrap();
-        assert_eq!(
-            (script.as_deref(), host),
-            (Some("x y.txt"), args(&["host", "21"]))
-        );
-        assert!(!f.prompt && !f.autologin && !f.verbose && f.buffer_size == 10);
-        assert!(
-            Ftp::new(Box::new(io::empty()), false)
-                .parse_args(args(&["-?"]))
-                .is_none()
-        );
-        let unknown = Ftp::new(Box::new(io::empty()), false).parse_args(args(&["-p", "host"]));
-        assert!(
-            unknown.is_none(),
-            "like ftp.exe, unknown flags such as -p show the usage"
-        );
-    }
-
-    /// Ftp wired to a local socket; returns the server end. `input` feeds prompts.
-    fn connected(input: &str) -> (Ftp, TcpStream) {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
-        let mut f = Ftp::new(Box::new(io::Cursor::new(input.to_string())), false);
-        f.control = Some(BufReader::new(c));
-        (f, l.accept().unwrap().0)
-    }
-
-    /// Minimal FTP server: passive data, `files` as (name, content).
-    /// `RETR stall` opens the data connection but never sends data or a final reply.
-    fn fake(s: TcpStream, files: Vec<(&'static str, &'static str)>) -> thread::JoinHandle<()> {
-        thread::spawn(move || {
-            let mut r = BufReader::new(s);
-            let mut data = None;
-            loop {
-                let mut line = String::new();
-                if r.read_line(&mut line).unwrap_or(0) == 0 {
-                    return;
-                }
-                let line = line.trim_end();
-                let (command, arg) = line.split_once(' ').unwrap_or((line, ""));
-                let reply = match command {
-                    "PASV" => {
-                        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-                        let p = l.local_addr().unwrap().port();
-                        data = Some(l);
-                        format!("227 ok (127,0,0,1,{},{})", p >> 8, p & 255)
-                    }
-                    "RETR" if arg == "stall" => {
-                        r.get_mut().write_all(b"150 ok\r\n").unwrap();
-                        let _data = data.take().unwrap().accept().unwrap();
-                        // Hold everything open until the client gives up.
-                        r.read_line(&mut String::new()).ok();
-                        return;
-                    }
-                    "RETR" | "NLST" => match files.iter().find(|f| f.0 == arg) {
-                        Some((_, body)) => {
-                            r.get_mut().write_all(b"150 ok\r\n").unwrap();
-                            let (mut d, _) = data.take().unwrap().accept().unwrap();
-                            d.write_all(body.as_bytes()).unwrap();
-                            "226 done".into()
-                        }
-                        None => "550 not found".into(),
-                    },
-                    _ => "200 ok".into(),
-                };
-                r.get_mut()
-                    .write_all(format!("{reply}\r\n").as_bytes())
-                    .unwrap();
-            }
-        })
-    }
-
-    fn tmpdir(name: &str) -> PathBuf {
-        let d = env::temp_dir().join(format!("ftp-test-{name}-{}", process::id()));
-        fs::remove_dir_all(&d).ok();
-        fs::create_dir_all(&d).unwrap();
-        d
-    }
-
-    #[test]
-    fn downloads() {
-        let (mut f, s) = connected("");
-        let files = vec![
-            ("a", "new"),
-            (
-                "*",
-                "../evil.txt\r\n/abs.txt\r\nC:\\evil\\drive.txt\r\nsub/ok.txt\r\n",
-            ),
-            ("C:\\evil\\drive.txt", "drive"),
-            ("../evil.txt", "evil"),
-            ("/abs.txt", "abs"),
-            ("sub/ok.txt", "ok"),
-        ];
-        let srv = fake(s, files);
-        f.prompt = false;
-        let dir = tmpdir("get");
-        let work = dir.join("work");
-        fs::create_dir_all(work.join("sub")).unwrap();
-        let x = work.join("x");
-        fs::write(&x, "keep").unwrap();
-        fs::write(work.join("x.part"), "mine").unwrap();
-
-        f.get("RETR missing".into(), x.to_str().unwrap());
-        let after_550 = fs::read_to_string(&x).unwrap();
-        assert_eq!(
-            after_550, "keep",
-            "a failed get must not touch the local file"
-        );
-        f.get("RETR a".into(), x.to_str().unwrap());
-        assert_eq!(fs::read_to_string(&x).unwrap(), "new");
-        assert_eq!(fs::read_to_string(work.join("x.part")).unwrap(), "mine");
-
-        env::set_current_dir(&work).unwrap(); // Only this test depends on the cwd.
-        f.exec("mget *");
-        assert_eq!(fs::read_to_string(work.join("evil.txt")).unwrap(), "evil");
-        assert_eq!(fs::read_to_string(work.join("abs.txt")).unwrap(), "abs");
-        assert_eq!(fs::read_to_string(work.join("drive.txt")).unwrap(), "drive");
-        let kept = fs::read_to_string(work.join("sub/ok.txt")).unwrap();
-        assert_eq!(
-            kept, "ok",
-            "names inside the cwd keep their directory, like ftp.exe"
-        );
-        assert!(
-            !dir.join("evil.txt").exists(),
-            "server names must not escape the cwd"
-        );
-        drop(f);
-        srv.join().unwrap();
-    }
-
-    #[test]
-    fn stalled_transfer_times_out() {
-        let (mut f, s) = connected("");
-        let srv = fake(s, vec![]);
-        f.timeout = Duration::from_millis(300);
-        let control = f.control.as_ref().unwrap().get_ref();
-        control.set_read_timeout(Some(f.timeout)).unwrap(); // As `open` does.
-        let local = tmpdir("stall").join("x");
-        f.get("RETR stall".into(), local.to_str().unwrap());
-        assert!(
-            f.control.is_none(),
-            "a silent server must not block forever"
-        );
-        srv.join().unwrap();
-    }
-
-    #[test]
-    fn replies() {
-        let (mut f, mut s) = connected("");
-        s.write_all(
-            b"junk line\r\n\r\n220 ready\r\n230-multi\r\n 230 not the end\r\n230\r\n331 next\r\n",
-        )
-        .unwrap();
-        let ready = Reply {
-            code: 220,
-            text: "220 ready\n".into(),
-        };
-        assert_eq!(f.reply(), ready);
-        assert_eq!(f.reply().code, 230);
-        assert_eq!(f.reply().code, 331);
-    }
-}
+mod tests;
